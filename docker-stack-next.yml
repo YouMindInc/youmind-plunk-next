@@ -1,0 +1,253 @@
+version: '3.8'
+
+# YouMind Plunk Next - Docker Swarm Stack
+# Rolling zero-downtime deployment for youmind-plunk-next
+#
+# Host nginx routes subdomain traffic to port 3001 on the host,
+# which maps to port 80 of the plunk container's internal nginx.
+# The internal nginx routes based on Host header to correct service.
+#
+# Domains (via host nginx):
+#   api.email.gooo.ai   → :3001 (Host: api.email.gooo.ai)
+#   app.email.gooo.ai   → :3001 (Host: app.email.gooo.ai)
+#   smtp.email.gooo.ai  → :465/:587 (SMTP)
+#
+# Deploy: docker stack deploy -c docker-stack-next.yml youmind-plunk-next
+
+services:
+  # ============================================================
+  # Infrastructure
+  # ============================================================
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: plunk
+      POSTGRES_USER: plunk
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-changeme123}
+    volumes:
+      - postgres_next_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U plunk"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+      placement:
+        constraints:
+          - node.role == manager
+    networks:
+      - plunk_next_net
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_next_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+      placement:
+        constraints:
+          - node.role == manager
+    networks:
+      - plunk_next_net
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-plunk}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-plunkminiopass}
+    volumes:
+      - minio_next_data:/data
+    ports:
+      - target: 9000
+        published: 9000
+        protocol: tcp
+        mode: ingress
+      - target: 9001
+        published: 9001
+        protocol: tcp
+        mode: ingress
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+      placement:
+        constraints:
+          - node.role == manager
+    networks:
+      - plunk_next_net
+
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    command: serve
+    environment:
+      - TZ=UTC
+    volumes:
+      - ntfy_next_cache:/var/cache/ntfy
+      - ntfy_next_etc:/etc/ntfy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --tries=1 http://localhost:80/v1/health -O - | grep -Eo '\"healthy\"\\s*:\\s*true' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+      placement:
+        constraints:
+          - node.role == manager
+    networks:
+      - plunk_next_net
+
+  # ============================================================
+  # Plunk Application (rolling update, 2 replicas)
+  # ============================================================
+
+  plunk:
+    image: ${STACK_IMAGE:-ghcr.io/youmindinc/youmind-plunk-next:latest}
+    environment:
+      SERVICE: all
+      NODE_ENV: production
+
+      # Database
+      DATABASE_URL: postgresql://plunk:${DB_PASSWORD:-changeme123}@postgres:5432/plunk
+      DIRECT_DATABASE_URL: postgresql://plunk:${DB_PASSWORD:-changeme123}@postgres:5432/plunk
+
+      # Redis
+      REDIS_URL: redis://redis:6379
+
+      # Security
+      JWT_SECRET: ${JWT_SECRET}
+
+      # Domains
+      API_DOMAIN: ${API_DOMAIN:-api.email.gooo.ai}
+      DASHBOARD_DOMAIN: ${DASHBOARD_DOMAIN:-app.email.gooo.ai}
+      LANDING_DOMAIN: ${LANDING_DOMAIN:-www.email.gooo.ai}
+      WIKI_DOMAIN: ${WIKI_DOMAIN:-docs.email.gooo.ai}
+      USE_HTTPS: "true"
+
+      # AWS SES
+      AWS_SES_REGION: ${AWS_SES_REGION}
+      AWS_SES_ACCESS_KEY_ID: ${AWS_SES_ACCESS_KEY_ID}
+      AWS_SES_SECRET_ACCESS_KEY: ${AWS_SES_SECRET_ACCESS_KEY}
+      SES_CONFIGURATION_SET: ${SES_CONFIGURATION_SET}
+      SES_CONFIGURATION_SET_NO_TRACKING: ${SES_CONFIGURATION_SET_NO_TRACKING:-}
+
+      # S3 / Minio
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-plunk}
+      S3_ACCESS_KEY_SECRET: ${MINIO_ROOT_PASSWORD:-plunkminiopass}
+      S3_BUCKET: uploads
+      S3_PUBLIC_URL: ${S3_PUBLIC_URL:-http://localhost:9000/uploads}
+      S3_FORCE_PATH_STYLE: "true"
+
+      # Notifications
+      NTFY_URL: http://ntfy/plunk-notifications
+
+      # SMTP domain (for cert extraction from acme.json)
+      SMTP_DOMAIN: ${SMTP_DOMAIN:-smtp.email.gooo.ai}
+
+      # Optional: disable new signups for private instance
+      DISABLE_SIGNUPS: ${DISABLE_SIGNUPS:-true}
+      AUTO_PROJECT_DISABLE: ${AUTO_PROJECT_DISABLE:-false}
+
+      # Optional: OAuth
+      GITHUB_OAUTH_CLIENT: ${GITHUB_OAUTH_CLIENT:-}
+      GITHUB_OAUTH_SECRET: ${GITHUB_OAUTH_SECRET:-}
+      GOOGLE_OAUTH_CLIENT: ${GOOGLE_OAUTH_CLIENT:-}
+      GOOGLE_OAUTH_SECRET: ${GOOGLE_OAUTH_SECRET:-}
+
+    ports:
+      # Internal nginx → host port 3001 (host nginx routes subdomains here)
+      - target: 80
+        published: 3001
+        protocol: tcp
+        mode: ingress
+      # SMTP ports (no conflict with old plunk)
+      - target: 465
+        published: 465
+        protocol: tcp
+        mode: ingress
+      - target: 587
+        published: 587
+        protocol: tcp
+        mode: ingress
+
+    volumes:
+      - plunk_next_data:/app/data
+      # Mount Certbot certs for SMTP TLS
+      - /etc/letsencrypt/live/smtp.email.gooo.ai/privkey.pem:/certs/privkey.pem:ro
+      - /etc/letsencrypt/live/smtp.email.gooo.ai/fullchain.pem:/certs/fullchain.pem:ro
+
+    stop_grace_period: 15s
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:80/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+    deploy:
+      replicas: 2
+      update_config:
+        parallelism: 1
+        delay: 10s
+        order: start-first        # 先起新容器再停旧容器，零停机
+        failure_action: rollback
+      rollback_config:
+        parallelism: 1
+        order: start-first
+      restart_policy:
+        condition: any
+        delay: 5s
+        max_attempts: 3
+        window: 2m
+      placement:
+        constraints:
+          - node.role == manager
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 768M
+        reservations:
+          memory: 256M
+    networks:
+      - plunk_next_net
+
+volumes:
+  postgres_next_data:
+    driver: local
+  redis_next_data:
+    driver: local
+  minio_next_data:
+    driver: local
+  plunk_next_data:
+    driver: local
+  ntfy_next_cache:
+    driver: local
+  ntfy_next_etc:
+    driver: local
+
+networks:
+  plunk_next_net:
+    driver: overlay
