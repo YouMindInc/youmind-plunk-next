@@ -1,0 +1,142 @@
+name: Build and Deploy (Swarm)
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME: youmind-plunk-next
+  REGISTRY: ghcr.io
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute lowercase owner
+        shell: bash
+        run: echo "OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}" >> $GITHUB_ENV
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Copy stack file to VPS
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          source: "docker-stack-next.yml"
+          target: "/home/ubuntu/projects/youmind-plunk-next"
+
+      - name: Deploy to Docker Swarm on VPS
+        uses: appleboy/ssh-action@v1.2.1
+        env:
+          STACK_IMAGE: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          # Security
+          DB_PASSWORD: ${{ secrets.PLUNK_NEXT_DB_PASSWORD }}
+          JWT_SECRET: ${{ secrets.PLUNK_NEXT_JWT_SECRET }}
+          # AWS SES (same account as old plunk)
+          AWS_SES_REGION: ${{ secrets.AWS_REGION }}
+          AWS_SES_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SES_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          SES_CONFIGURATION_SET: ${{ secrets.AWS_SES_CONFIGURATION_SET }}
+          SES_CONFIGURATION_SET_NO_TRACKING: ${{ secrets.PLUNK_NEXT_SES_NO_TRACKING }}
+          # Minio storage
+          MINIO_ROOT_USER: ${{ secrets.PLUNK_NEXT_MINIO_USER }}
+          MINIO_ROOT_PASSWORD: ${{ secrets.PLUNK_NEXT_MINIO_PASSWORD }}
+          # Domains
+          API_DOMAIN: api.email.gooo.ai
+          DASHBOARD_DOMAIN: app.email.gooo.ai
+          LANDING_DOMAIN: www.email.gooo.ai
+          WIKI_DOMAIN: docs.email.gooo.ai
+          SMTP_DOMAIN: smtp.email.gooo.ai
+          S3_PUBLIC_URL: https://api.email.gooo.ai/storage/uploads
+          # Auth tokens for GHCR
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: STACK_IMAGE,DB_PASSWORD,JWT_SECRET,AWS_SES_REGION,AWS_SES_ACCESS_KEY_ID,AWS_SES_SECRET_ACCESS_KEY,SES_CONFIGURATION_SET,SES_CONFIGURATION_SET_NO_TRACKING,MINIO_ROOT_USER,MINIO_ROOT_PASSWORD,API_DOMAIN,DASHBOARD_DOMAIN,LANDING_DOMAIN,WIKI_DOMAIN,SMTP_DOMAIN,S3_PUBLIC_URL,GHCR_USERNAME,GHCR_TOKEN
+          script: |
+            set -euo pipefail
+            mkdir -p /home/ubuntu/projects/youmind-plunk-next
+
+            # Init swarm if not already active
+            docker info | grep -q 'Swarm: active' || docker swarm init || true
+
+            # Login to GHCR for pulling private images
+            if [ -n "${GHCR_TOKEN:-}" ] && [ -n "${GHCR_USERNAME:-}" ]; then
+              echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+            fi
+
+            # Write env file for stack variable interpolation
+            cat > /home/ubuntu/projects/youmind-plunk-next/stack.env << EOF
+            STACK_IMAGE=${STACK_IMAGE}
+            DB_PASSWORD=${DB_PASSWORD}
+            JWT_SECRET=${JWT_SECRET}
+            AWS_SES_REGION=${AWS_SES_REGION}
+            AWS_SES_ACCESS_KEY_ID=${AWS_SES_ACCESS_KEY_ID}
+            AWS_SES_SECRET_ACCESS_KEY=${AWS_SES_SECRET_ACCESS_KEY}
+            SES_CONFIGURATION_SET=${SES_CONFIGURATION_SET}
+            SES_CONFIGURATION_SET_NO_TRACKING=${SES_CONFIGURATION_SET_NO_TRACKING:-}
+            MINIO_ROOT_USER=${MINIO_ROOT_USER:-plunk}
+            MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-plunkminiopass}
+            API_DOMAIN=${API_DOMAIN}
+            DASHBOARD_DOMAIN=${DASHBOARD_DOMAIN}
+            LANDING_DOMAIN=${LANDING_DOMAIN}
+            WIKI_DOMAIN=${WIKI_DOMAIN}
+            SMTP_DOMAIN=${SMTP_DOMAIN}
+            S3_PUBLIC_URL=${S3_PUBLIC_URL}
+            EOF
+
+            set -a; . /home/ubuntu/projects/youmind-plunk-next/stack.env; set +a
+
+            echo "Deploying image: $STACK_IMAGE"
+
+            # Create external volumes if not exist
+            docker volume create youmind-plunk-next_postgres_next_data || true
+            docker volume create youmind-plunk-next_redis_next_data || true
+            docker volume create youmind-plunk-next_minio_next_data || true
+            docker volume create youmind-plunk-next_plunk_next_data || true
+            docker volume create youmind-plunk-next_ntfy_next_cache || true
+            docker volume create youmind-plunk-next_ntfy_next_etc || true
+
+            # Rolling deploy (start-first ensures zero downtime for plunk service)
+            docker stack deploy \
+              -c /home/ubuntu/projects/youmind-plunk-next/docker-stack-next.yml \
+              youmind-plunk-next \
+              --with-registry-auth \
+              --prune
+
+            echo "Deployment complete. Stack services:"
+            docker stack services youmind-plunk-next | cat
